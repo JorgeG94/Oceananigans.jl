@@ -428,5 +428,30 @@ reduced_z_advection_log = (:info, "Using the advection scheme UpwindBiased(order
         @testset "HydrostaticFreeSurfaceModel with Float32 CATKE [$arch]" begin
             @test time_step_hydrostatic_model_with_catke_works(arch, Float32)
         end
+
+        @testset "Vector-invariant momentum tendencies in three kernels [$arch]" begin
+            underlying_grid = LatitudeLongitudeGrid(arch, size=(16, 12, 4), halo=(7, 7, 7),
+                                                    longitude=(0, 60), latitude=(-30, 30), z=(-1000, 0))
+            grid = ImmersedBoundaryGrid(underlying_grid, GridFittedBottom((λ, φ) -> -800 + 10λ))
+            model = HydrostaticFreeSurfaceModel(grid; momentum_advection = WENOVectorInvariant(),
+                                                coriolis = HydrostaticSphericalCoriolis(),
+                                                closure = HorizontalScalarDiffusivity(ν=1e3),
+                                                tracers = :b, buoyancy = BuoyancyTracer())
+            set!(model, u = (λ, φ, z) -> sind(6λ) * cosd(4φ), v = (λ, φ, z) -> cosd(3λ) * sind(8φ), b = (λ, φ, z) -> 1e-5 * z)
+
+            HFSM = Oceananigans.Models.HydrostaticFreeSurfaceModels
+            Gⁿ = model.timestepper.Gⁿ
+            HFSM.compute_hydrostatic_momentum_tendencies!(model, model.velocities, :xyz)
+            Gu_split, Gv_split = Array(interior(Gⁿ.u)), Array(interior(Gⁿ.v))
+
+            # the generic method, one kernel per velocity component
+            invoke(HFSM.launch_momentum_tendency_kernels!, Tuple{Any, Any, Any, Any},
+                   model.advection.momentum, model, model.velocities, :xyz)
+            Gu_fused, Gv_fused = Array(interior(Gⁿ.u)), Array(interior(Gⁿ.v))
+
+            @test maximum(abs, Gu_fused) > 0
+            @test Gu_split == Gu_fused
+            @test Gv_split == Gv_fused
+        end
     end
 end

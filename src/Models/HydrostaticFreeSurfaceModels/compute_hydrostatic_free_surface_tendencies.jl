@@ -1,5 +1,7 @@
 using Oceananigans: MomentumTendency, TendencyCallsite, TracerTendencyCallsite, UpdateStateCallsite, fields,
                     prognostic_fields
+using Oceananigans.Advection: VectorInvariant, bernoulli_head_U, bernoulli_head_V, horizontal_advection_U,
+                              horizontal_advection_V, vertical_advection_U, vertical_advection_V
 using Oceananigans.Biogeochemistry: add_biogeochemical_transitions!, biogeochemical_auxiliary_fields, update_tendencies!
 using Oceananigans.Fields: immersed_boundary_condition
 using Oceananigans.Grids: halo_size
@@ -149,7 +151,11 @@ end
 
 Compute momentum tendencies for `u` and `v` over `kernel_parameters`, which may be an active cells map.
 """
-function compute_hydrostatic_momentum_tendencies!(model, velocities, kernel_parameters)
+compute_hydrostatic_momentum_tendencies!(model, velocities, kernel_parameters) =
+    launch_momentum_tendency_kernels!(model.advection.momentum, model, velocities, kernel_parameters)
+
+# One kernel per velocity component
+function launch_momentum_tendency_kernels!(momentum_advection, model, velocities, kernel_parameters)
 
     grid = model.grid
     arch = architecture(grid)
@@ -197,6 +203,61 @@ function compute_hydrostatic_momentum_tendencies!(model, velocities, kernel_para
     return nothing
 end
 
+# Vector-invariant advection is computed in three kernels per component, each adding the next term of
+# U_dot_∇u = (horizontal + vertical) + Bernoulli head into Gⁿ: kernels that each need fewer registers than
+# the whole tendency, with the same operations in the same order as `compute_hydrostatic_free_surface_Gu!`.
+function launch_momentum_tendency_kernels!(momentum_advection::VectorInvariant, model, velocities, kernel_parameters)
+
+    grid = model.grid
+    arch = architecture(grid)
+    Gu = model.timestepper.Gⁿ.u
+    Gv = model.timestepper.Gⁿ.v
+
+    u_immersed_bc = immersed_boundary_condition(velocities.u)
+    v_immersed_bc = immersed_boundary_condition(velocities.v)
+
+    launch!(arch, grid, kernel_parameters, compute_horizontal_advection_Gu!, Gu, grid, momentum_advection, velocities)
+    launch!(arch, grid, kernel_parameters, add_vertical_advection_Gu!, Gu, grid, momentum_advection, velocities)
+    launch!(arch, grid, kernel_parameters, compute_horizontal_advection_Gv!, Gv, grid, momentum_advection, velocities)
+    launch!(arch, grid, kernel_parameters, add_vertical_advection_Gv!, Gv, grid, momentum_advection, velocities)
+
+    launch!(arch, grid, kernel_parameters,
+            complete_hydrostatic_free_surface_Gu!, Gu, grid,
+            momentum_advection,
+            model.coriolis,
+            model.closure,
+            u_immersed_bc,
+            velocities,
+            model.free_surface,
+            model.tracers,
+            model.buoyancy,
+            model.closure_fields,
+            model.pressure.pHY′,
+            model.auxiliary_fields,
+            model.vertical_coordinate,
+            model.clock,
+            model.forcing.u)
+
+    launch!(arch, grid, kernel_parameters,
+            complete_hydrostatic_free_surface_Gv!, Gv, grid,
+            momentum_advection,
+            model.coriolis,
+            model.closure,
+            v_immersed_bc,
+            velocities,
+            model.free_surface,
+            model.tracers,
+            model.buoyancy,
+            model.closure_fields,
+            model.pressure.pHY′,
+            model.auxiliary_fields,
+            model.vertical_coordinate,
+            model.clock,
+            model.forcing.v)
+
+    return nothing
+end
+
 function compute_biogeochemical_transitions!(model, kernel_parameters)
     model_fields = merge(hydrostatic_fields(model.transport_velocities, model.free_surface, model.tracers),
                          model.auxiliary_fields,
@@ -236,6 +297,60 @@ end
                                                                          velocities, free_surface, tracers, buoyancy,
                                                                          closure_fields, hydrostatic_pressure, auxiliary_fields,
                                                                          vertical_coordinate, clock, forcing)
+end
+
+#####
+##### Vector-invariant momentum tendencies in three kernels
+#####
+
+@kernel function compute_horizontal_advection_Gu!(Gu, grid, advection, velocities)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gu[i, j, k] = horizontal_advection_U(i, j, k, grid, advection, velocities.u, velocities.v)
+end
+
+@kernel function compute_horizontal_advection_Gv!(Gv, grid, advection, velocities)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gv[i, j, k] = horizontal_advection_V(i, j, k, grid, advection, velocities.u, velocities.v)
+end
+
+@kernel function add_vertical_advection_Gu!(Gu, grid, advection, velocities)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gu[i, j, k] = Gu[i, j, k] + vertical_advection_U(i, j, k, grid, advection, velocities)
+end
+
+@kernel function add_vertical_advection_Gv!(Gv, grid, advection, velocities)
+    i, j, k = @index(Global, NTuple)
+    @inbounds Gv[i, j, k] = Gv[i, j, k] + vertical_advection_V(i, j, k, grid, advection, velocities)
+end
+
+""" Complete the u-velocity tendency from the sum of horizontal and vertical advection in `Gu`. """
+@kernel function complete_hydrostatic_free_surface_Gu!(Gu, grid,
+                                                       advection, coriolis, closure, u_immersed_bc,
+                                                       velocities, free_surface, tracers, buoyancy,
+                                                       closure_fields, hydrostatic_pressure, auxiliary_fields,
+                                                       vertical_coordinate, clock, forcing)
+    i, j, k = @index(Global, NTuple)
+    @inbounds advection_term = Gu[i, j, k] + bernoulli_head_U(i, j, k, grid, advection, velocities.u, velocities.v)
+    @inbounds Gu[i, j, k] = u_velocity_tendency_given_advection(i, j, k, grid, advection_term,
+                                                                advection, coriolis, closure, u_immersed_bc,
+                                                                velocities, free_surface, tracers, buoyancy,
+                                                                closure_fields, hydrostatic_pressure, auxiliary_fields,
+                                                                vertical_coordinate, clock, forcing)
+end
+
+""" Complete the v-velocity tendency from the sum of horizontal and vertical advection in `Gv`. """
+@kernel function complete_hydrostatic_free_surface_Gv!(Gv, grid,
+                                                       advection, coriolis, closure, v_immersed_bc,
+                                                       velocities, free_surface, tracers, buoyancy,
+                                                       closure_fields, hydrostatic_pressure, auxiliary_fields,
+                                                       vertical_coordinate, clock, forcing)
+    i, j, k = @index(Global, NTuple)
+    @inbounds advection_term = Gv[i, j, k] + bernoulli_head_V(i, j, k, grid, advection, velocities.u, velocities.v)
+    @inbounds Gv[i, j, k] = v_velocity_tendency_given_advection(i, j, k, grid, advection_term,
+                                                                advection, coriolis, closure, v_immersed_bc,
+                                                                velocities, free_surface, tracers, buoyancy,
+                                                                closure_fields, hydrostatic_pressure, auxiliary_fields,
+                                                                vertical_coordinate, clock, forcing)
 end
 
 #####
