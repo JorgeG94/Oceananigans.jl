@@ -55,7 +55,7 @@ OceananigansMakieExt = "Makie"
 OceananigansMetalExt = ["Metal", "AbstractFFTs"]
 OceananigansNCCLExt = ["NCCL", "CUDA"]
 OceananigansNCDatasetsExt = "NCDatasets"
-OceananigansOneAPIExt = "oneAPI"
+OceananigansOneAPIExt = ["oneAPI", "AbstractFFTs"]
 OceananigansZarrExt = "Zarr"
 
 [compat]
